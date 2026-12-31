@@ -99,6 +99,10 @@
         </nav>
 
         <div class="flex items-center gap-2">
+          <button type="button" onclick="openSyncConfigModal()"
+            class="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition">
+            Cloud Sync
+          </button>
           <button type="button" onclick="syncFromServer(true)"
             class="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
             Sinkron
@@ -374,13 +378,43 @@
     </div>
   </div>
 
+  <!-- Cloud Sync Config Modal (for cross-device sync outside Apps Script) -->
+  <div id="syncModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
+    <div class="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl border border-slate-100 space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="text-sm font-bold text-slate-900">Pengaturan Sinkronisasi Lintas Perangkat</h3>
+        <button type="button" onclick="closeSyncConfigModal()" class="text-xs text-slate-400 hover:text-slate-700">Tutup</button>
+      </div>
+      <p class="text-xs text-slate-500 leading-relaxed">
+        Di Google Apps Script Web App, sinkronisasi otomatis memakai <code class="font-semibold">google.script.run</code>.
+        Untuk pratinjau/hosting luar, isi URL endpoint JSON/Apps Script Web App (GET mengembalikan <code class="font-semibold">{ pengajuan, harian, bulanan }</code>, POST menyimpan aksi).
+      </p>
+      <div>
+        <label for="syncEndpointInput" class="block text-xs font-medium text-slate-600 mb-1">Endpoint URL (opsional)</label>
+        <input id="syncEndpointInput" type="url" placeholder="https://script.google.com/macros/s/.../exec"
+          class="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-xs focus:border-indigo-500 focus:outline-none" />
+      </div>
+      <div class="flex items-center justify-between pt-2">
+        <button type="button" onclick="clearSyncEndpoint()"
+          class="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50">
+          Reset Lokal
+        </button>
+        <div class="flex gap-2">
+          <button type="button" onclick="closeSyncConfigModal()" class="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600">Batal</button>
+          <button type="button" onclick="saveSyncEndpoint()" class="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700">Simpan &amp; Sinkron</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script>
     // Konfigurasi kunci penyimpanan lokal
     const STORAGE_KEYS = {
       session: 'rjs_auth_session_v1',
       pengajuan: 'rjs_pengajuan_v1',
       harian: 'rjs_harian_v1',
-      bulanan: 'rjs_bulanan_v1'
+      bulanan: 'rjs_bulanan_v1',
+      syncUrl: 'rjs_cloud_sync_url_v1'
     };
 
     const DEMO_CREDS = {
@@ -392,47 +426,96 @@
       pengajuan: [],
       harian: [],
       bulanan: [],
-      pollTimer: null
+      pollTimer: null,
+      channel: (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('rjs_keuangan_sync') : null
     };
 
     function isAppsScript() {
       return typeof google !== 'undefined' && google.script && typeof google.script.run === 'object';
     }
 
-    function formatRupiah(num) {
-      const n = Number(num) || 0;
-      return new Intl.NumberFormat('id-ID', {
-        style: 'currency',
-        currency: 'IDR',
-        maximumFractionDigits: 0
-      }).format(n);
+    function getSyncEndpoint() {
+      try {
+        return (localStorage.getItem(STORAGE_KEYS.syncUrl) || '').trim();
+      } catch (_) {
+        return '';
+      }
     }
 
-    function showToast(msg, isError = false) {
+    function openSyncConfigModal() {
+      document.getElementById('syncEndpointInput').value = getSyncEndpoint();
+      const modal = document.getElementById('syncModal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function closeSyncConfigModal() {
+      const modal = document.getElementById('syncModal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    function saveSyncEndpoint() {
+      const val = (document.getElementById('syncEndpointInput').value || '').trim();
       try {
-        const el = document.getElementById('toast');
-        if (!el) return;
-        el.textContent = msg;
-        el.className = `fixed bottom-5 right-5 z-50 max-w-sm rounded-2xl px-4 py-3 text-xs font-medium text-white shadow-xl ${
-          isError ? 'bg-rose-600' : 'bg-slate-900'
-        }`;
-        el.classList.remove('hidden');
-        clearTimeout(showToast._t);
-        showToast._t = setTimeout(() => el.classList.add('hidden'), 3200);
+        if (val) localStorage.setItem(STORAGE_KEYS.syncUrl, val);
+        else localStorage.removeItem(STORAGE_KEYS.syncUrl);
+      } catch (_) {}
+      closeSyncConfigModal();
+      startPolling();
+      syncFromServer(true);
+    }
+
+    function clearSyncEndpoint() {
+      document.getElementById('syncEndpointInput').value = '';
+      try { localStorage.removeItem(STORAGE_KEYS.syncUrl); } catch (_) {}
+      closeSyncConfigModal();
+      startPolling();
+      showToast('Kembali ke mode pratinjau lokal.');
+    }
+
+    function broadcastLocalUpdate() {
+      try {
+        if (state.channel) {
+          state.channel.postMessage({ type: 'DATA_UPDATED', ts: Date.now() });
+        }
       } catch (_) {}
     }
 
-    function togglePasswordVisibility() {
-      const input = document.getElementById('loginPassword');
-      if (!input) return;
-      input.type = input.type === 'password' ? 'text' : 'password';
+    function pushActionToCloud(action, payload) {
+      if (isAppsScript()) {
+        const fnMap = {
+          simpanData: 'simpanData',
+          updateData: 'updateData',
+          deleteDataById: 'deleteDataById',
+          updateStatusData: 'updateStatusData',
+          simpanHarian: 'simpanHarian',
+          deleteHarianById: 'deleteHarianById',
+          simpanBulanan: 'simpanBulanan',
+          deleteBulananById: 'deleteBulananById'
+        };
+        const fnName = fnMap[action];
+        if (fnName && typeof google.script.run[fnName] === 'function') {
+          google.script.run
+            .withFailureHandler(() => showToast('Gagal kirim perubahan ke server.', true))[fnName](payload);
+        }
+        return;
+      }
+
+      const endpoint = getSyncEndpoint();
+      if (!endpoint) return;
+
+      fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action, payload, updatedAt: Date.now() })
+      }).catch(() => {});
     }
 
-    function getSavedSession() {
-      try {
-        return localStorage.getItem(STORAGE_KEYS.session) || sessionStorage.getItem(STORAGE_KEYS.session);
-      } catch (_) {
-        return null;
+    function startPolling() {
+      clearInterval(state.pollTimer);
+      if (isAppsScript() || getSyncEndpoint()) {
+        state.pollTimer = setInterval(() => syncFromServer(false), 15000);
       }
     }
 
@@ -478,15 +561,15 @@
       document.getElementById('loginOverlay').classList.add('hidden');
       document.getElementById('appShell').classList.remove('hidden');
       const badge = document.getElementById('modeBadge');
+      const endpoint = getSyncEndpoint();
       badge.textContent = isAppsScript()
         ? `Apps Script Web App • ${username}`
-        : `Mode Pratinjau Lokal • ${username}`;
+        : endpoint
+          ? `Cloud Sync Aktif • ${username}`
+          : `Mode Pratinjau Lokal • ${username}`;
 
       syncFromServer(false);
-      clearInterval(state.pollTimer);
-      if (isAppsScript()) {
-        state.pollTimer = setInterval(() => syncFromServer(false), 30000);
-      }
+      startPolling();
     }
 
     function logout() {
@@ -545,34 +628,62 @@
     }
 
     function syncFromServer(notify = false) {
-      if (!isAppsScript()) {
-        loadLocalData();
-        renderTable();
-        renderHarian();
-        renderBulanan();
-        updateSummaryKPI();
-        if (notify) showToast('Data pratinjau lokal dimuat.');
+      if (isAppsScript()) {
+        google.script.run
+          .withSuccessHandler((payload) => {
+            if (payload) {
+              state.pengajuan = Array.isArray(payload.pengajuan) ? payload.pengajuan : [];
+              state.harian = Array.isArray(payload.harian) ? payload.harian : [];
+              state.bulanan = Array.isArray(payload.bulanan) ? payload.bulanan : [];
+              persistLocalData();
+            }
+            renderTable();
+            renderHarian();
+            renderBulanan();
+            updateSummaryKPI();
+            if (notify) showToast('Data tersinkronkan dengan Google Sheets.');
+          })
+          .withFailureHandler(() => {
+            if (notify) showToast('Gagal sinkronisasi, menampilkan cache lokal.', true);
+          })
+          .getAllData();
         return;
       }
 
-      google.script.run
-        .withSuccessHandler((payload) => {
-          if (payload) {
-            state.pengajuan = Array.isArray(payload.pengajuan) ? payload.pengajuan : [];
-            state.harian = Array.isArray(payload.harian) ? payload.harian : [];
-            state.bulanan = Array.isArray(payload.bulanan) ? payload.bulanan : [];
-            persistLocalData();
-          }
-          renderTable();
-          renderHarian();
-          renderBulanan();
-          updateSummaryKPI();
-          if (notify) showToast('Data tersinkronkan dengan Google Sheets.');
-        })
-        .withFailureHandler(() => {
-          if (notify) showToast('Gagal sinkronisasi, menampilkan cache lokal.', true);
-        })
-        .getAllData();
+      const endpoint = getSyncEndpoint();
+      if (endpoint) {
+        fetch(endpoint, { cache: 'no-store' })
+          .then((r) => r.json())
+          .then((payload) => {
+            if (payload) {
+              state.pengajuan = Array.isArray(payload.pengajuan) ? payload.pengajuan : state.pengajuan;
+              state.harian = Array.isArray(payload.harian) ? payload.harian : state.harian;
+              state.bulanan = Array.isArray(payload.bulanan) ? payload.bulanan : state.bulanan;
+              persistLocalData();
+            }
+            renderTable();
+            renderHarian();
+            renderBulanan();
+            updateSummaryKPI();
+            if (notify) showToast('Data tersinkronkan dari Cloud.');
+          })
+          .catch(() => {
+            loadLocalData();
+            renderTable();
+            renderHarian();
+            renderBulanan();
+            updateSummaryKPI();
+            if (notify) showToast('Endpoint tidak terjangkau, pakai cache lokal.', true);
+          });
+        return;
+      }
+
+      loadLocalData();
+      renderTable();
+      renderHarian();
+      renderBulanan();
+      updateSummaryKPI();
+      if (notify) showToast('Data pratinjau lokal dimuat.');
     }
 
     function recalcForm() {
@@ -636,6 +747,7 @@
           state.pengajuan.unshift(record);
         }
         persistLocalData();
+        broadcastLocalUpdate();
         renderTable();
         updateSummaryKPI();
         resetForm();
@@ -657,6 +769,7 @@
       } else {
         if (btn) btn.disabled = false;
         applyLocal();
+        pushActionToCloud(editId ? 'updateData' : 'simpanData', record);
       }
     }
 
@@ -681,12 +794,11 @@
     function deleteRecord(id) {
       state.pengajuan = state.pengajuan.filter((r) => String(r.id) !== String(id));
       persistLocalData();
+      broadcastLocalUpdate();
       renderTable();
       updateSummaryKPI();
       showToast('Data pengajuan dihapus.');
-      if (isAppsScript()) {
-        google.script.run.deleteDataById(id);
-      }
+      pushActionToCloud('deleteDataById', id);
     }
 
     function openStatusModal(id) {
@@ -715,13 +827,11 @@
         String(r.id) === String(id) ? { ...r, status, tanggalBayar } : r
       );
       persistLocalData();
+      broadcastLocalUpdate();
       renderTable();
       closeStatusModal();
       showToast('Status diperbarui.');
-
-      if (isAppsScript()) {
-        google.script.run.updateStatusData({ id, status, tanggalBayar });
-      }
+      pushActionToCloud('updateStatusData', { id, status, tanggalBayar });
     }
 
     function statusBadge(status) {
@@ -826,9 +936,10 @@
     function deleteHarian(id) {
       state.harian = state.harian.filter((r) => String(r.id) !== String(id));
       persistLocalData();
+      broadcastLocalUpdate();
       renderHarian();
       showToast('Catatan harian dihapus.');
-      if (isAppsScript()) google.script.run.deleteHarianById(id);
+      pushActionToCloud('deleteHarianById', id);
     }
 
     function renderBulanan() {
@@ -855,9 +966,10 @@
     function deleteBulanan(id) {
       state.bulanan = state.bulanan.filter((r) => String(r.id) !== String(id));
       persistLocalData();
+      broadcastLocalUpdate();
       renderBulanan();
       showToast('Catatan bulanan dihapus.');
-      if (isAppsScript()) google.script.run.deleteBulananById(id);
+      pushActionToCloud('deleteBulananById', id);
     }
 
     function switchTab(tab) {
@@ -879,6 +991,43 @@
       updateSummaryKPI();
     }
 
+    function togglePasswordVisibility() {
+      const input = document.getElementById('loginPassword');
+      const btn = document.querySelector('#loginForm button[type="button"]');
+      if (!input) return;
+      const isHidden = input.type === 'password';
+      input.type = isHidden ? 'text' : 'password';
+      if (btn) btn.textContent = isHidden ? 'Sembunyi' : 'Lihat';
+    }
+
+    function getSavedSession() {
+      try {
+        return sessionStorage.getItem(STORAGE_KEYS.session) || localStorage.getItem(STORAGE_KEYS.session);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function formatRupiah(num) {
+      const value = Number(num) || 0;
+      return 'Rp ' + value.toLocaleString('id-ID');
+    }
+
+    let toastTimer = null;
+    function showToast(message, isError = false) {
+      const toast = document.getElementById('toast');
+      if (!toast) return;
+      toast.textContent = message;
+      toast.className =
+        'fixed bottom-5 right-5 z-50 max-w-sm rounded-2xl px-4 py-3 text-xs font-medium text-white shadow-xl ' +
+        (isError ? 'bg-rose-600' : 'bg-slate-900');
+      toast.classList.remove('hidden');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        toast.classList.add('hidden');
+      }, 3000);
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
       document.getElementById('tanggal').valueAsDate = new Date();
       document.getElementById('harianTanggal').valueAsDate = new Date();
@@ -898,11 +1047,12 @@
         };
         state.harian.unshift(item);
         persistLocalData();
+        broadcastLocalUpdate();
         renderHarian();
         e.target.reset();
         document.getElementById('harianTanggal').valueAsDate = new Date();
         showToast('Pembayaran harian ditambahkan.');
-        if (isAppsScript()) google.script.run.simpanHarian(item);
+        pushActionToCloud('simpanHarian', item);
       });
 
       document.getElementById('bulananForm').addEventListener('submit', (e) => {
@@ -915,11 +1065,35 @@
         };
         state.bulanan.unshift(item);
         persistLocalData();
+        broadcastLocalUpdate();
         renderBulanan();
         e.target.reset();
         document.getElementById('bulananPeriode').value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
         showToast('Pembayaran bulanan ditambahkan.');
-        if (isAppsScript()) google.script.run.simpanBulanan(item);
+        pushActionToCloud('simpanBulanan', item);
+      });
+
+      // Sinkronisasi instan antar tab di browser yang sama
+      if (state.channel) {
+        state.channel.onmessage = (ev) => {
+          if (ev && ev.data && ev.data.type === 'DATA_UPDATED') {
+            syncFromServer(false);
+          }
+        };
+      }
+      window.addEventListener('storage', (ev) => {
+        if (
+          ev.key === STORAGE_KEYS.pengajuan ||
+          ev.key === STORAGE_KEYS.harian ||
+          ev.key === STORAGE_KEYS.bulanan
+        ) {
+          syncFromServer(false);
+        }
+      });
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && !document.getElementById('appShell').classList.contains('hidden')) {
+          syncFromServer(false);
+        }
       });
 
       loadLocalData();
