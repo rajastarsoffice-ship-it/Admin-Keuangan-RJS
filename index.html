@@ -327,18 +327,19 @@
           <form id="settingsForm" class="bg-white p-5 rounded-xl shadow-sm border space-y-3 text-sm">
             <h2 class="font-bold text-base mb-2">Profil Perusahaan & Rekening</h2>
 
-            <div class="flex items-center gap-4 pb-3 border-b">
+            <div class="flex items-start gap-4 pb-3 border-b">
               <div id="setLogoPreview" class="w-16 h-16 rounded-xl bg-blue-700 text-white flex items-center justify-center font-bold text-xl overflow-hidden shrink-0">FC</div>
               <div class="flex-1 space-y-1.5">
-                <label class="block font-medium">Logo Perusahaan</label>
+                <label class="block font-medium">Logo Perusahaan (Google Drive)</label>
                 <div class="flex flex-wrap gap-2">
                   <label class="bg-slate-100 hover:bg-slate-200 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer border">
-                    Pilih Gambar
+                    Upload ke Drive
                     <input id="setLogoInput" type="file" accept="image/*" onchange="handleLogoUpload(event)" class="hidden" />
                   </label>
                   <button type="button" onclick="removeLogo()" class="bg-red-50 hover:bg-red-100 text-red-600 px-3 py-1.5 rounded-lg text-xs font-medium">Hapus Logo</button>
                 </div>
-                <p class="text-[11px] text-slate-400">PNG/JPG/WebP. Otomatis diperkecil agar sinkronisasi tetap ringan.</p>
+                <input id="setLogoUrl" type="url" readonly class="w-full border rounded-lg px-2.5 py-1.5 text-xs bg-slate-50 text-slate-600" placeholder="URL logo Google Drive akan muncul di sini" />
+                <p id="logoMetaInfo" class="text-[11px] text-slate-400">Belum ada logo di Google Drive.</p>
               </div>
             </div>
 
@@ -431,7 +432,7 @@
 
   <script>
     const STORAGE_KEY = 'fincorp_id_data_v1';
-    const DEFAULT_GAS_URL = '';
+    const DEFAULT_GAS_URL =https://script.google.com/macros/s/AKfycbyv0i2KekIPpOjkmeQWcfuXdyiW-5rw-5L4o4U-dGrSY9w9dHpG5RpzE8J6ErX84zI/exec '';
 
     let chartInstance = null;
 
@@ -447,6 +448,8 @@
         user: 'admin',
         pass: 'admin123',
         logo: '',
+        logoUrl: '',
+        logoFileId: '',
         gasUrl: DEFAULT_GAS_URL
       },
       transactions: [],
@@ -508,9 +511,13 @@
       return terbilang(Math.floor(angka / 1000000000000)) + ' Triliun ' + terbilang(angka % 1000000000000);
     }
 
-    // LOGO
+    // LOGO (GOOGLE DRIVE)
+    function getActiveLogoSrc() {
+      return state.settings.logoUrl || state.settings.logo || '';
+    }
+
     function applyLogoUI() {
-      const logo = state.settings.logo || '';
+      const logo = getActiveLogoSrc();
       const targets = [
         { id: 'loginLogoBox', cls: 'w-full h-full object-contain bg-white' },
         { id: 'headerLogoBox', cls: 'w-full h-full object-contain bg-white' },
@@ -520,7 +527,7 @@
         const el = document.getElementById(t.id);
         if (!el) return;
         if (logo) {
-          el.innerHTML = `<img src="${logo}" alt="Logo" class="${t.cls}" />`;
+          el.innerHTML = `<img src="${logo}" alt="Logo" referrerpolicy="no-referrer" class="${t.cls}" />`;
           el.classList.remove('bg-blue-700', 'text-white');
           el.classList.add('bg-white', 'border');
         } else {
@@ -529,16 +536,28 @@
           el.classList.remove('bg-white', 'border');
         }
       });
+
+      const urlInput = document.getElementById('setLogoUrl');
+      if (urlInput) urlInput.value = state.settings.logoUrl || '';
+
+      const meta = document.getElementById('logoMetaInfo');
+      if (meta) {
+        meta.textContent = state.settings.logoUrl
+          ? 'Logo tersimpan di Google Drive (aman dari batas 50.000 karakter).'
+          : 'Simpan URL GAS dulu agar upload langsung masuk ke Google Drive.';
+      }
     }
 
     function handleLogoUpload(event) {
       const file = event.target.files[0];
       if (!file) return;
+      const gasUrl = state.settings.gasUrl;
+
       const reader = new FileReader();
       reader.onload = e => {
         const img = new Image();
-        img.onload = () => {
-          const max = 220;
+        img.onload = async () => {
+          const max = 512;
           let w = img.width, h = img.height;
           if (w > max || h > max) {
             if (w > h) { h = Math.round((h * max) / w); w = max; }
@@ -548,10 +567,47 @@
           canvas.width = w;
           canvas.height = h;
           const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
-          state.settings.logo = canvas.toDataURL('image/png', 0.85);
-          saveLocal();
-          applyLogoUI();
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+
+          if (!gasUrl) {
+            state.settings.logo = dataUrl;
+            saveLocal();
+            applyLogoUI();
+            alert('URL GAS belum diisi: logo disimpan sementara secara lokal.');
+            return;
+          }
+
+          try {
+            document.getElementById('syncStatus').textContent = 'Mengunggah logo ke Google Drive...';
+            const res = await fetch(gasUrl, {
+              method: 'POST',
+              body: JSON.stringify({
+                action: 'uploadLogo',
+                dataUrl,
+                mimeType: 'image/jpeg',
+                fileName: file.name.replace(/\.[^.]+$/, ''),
+                oldFileId: state.settings.logoFileId || ''
+              })
+            });
+            const json = await res.json();
+            if (json.status === 'ok' && json.logoUrl) {
+              state.settings.logoUrl = json.logoUrl;
+              state.settings.logoFileId = json.logoFileId || '';
+              state.settings.logo = '';
+              saveLocal();
+              renderSettingsForm();
+              renderAll();
+              alert('Logo berhasil diunggah ke Google Drive!');
+            } else {
+              throw new Error(json.message || 'Upload logo gagal');
+            }
+          } catch (err) {
+            document.getElementById('syncStatus').textContent = 'Gagal upload logo ke Drive';
+            alert('Error upload logo: ' + err.message);
+          }
         };
         img.src = e.target.result;
       };
@@ -560,7 +616,10 @@
 
     function removeLogo() {
       state.settings.logo = '';
+      state.settings.logoUrl = '';
+      state.settings.logoFileId = '';
       saveLocal();
+      renderSettingsForm();
       applyLogoUI();
     }
 
@@ -817,6 +876,7 @@
       const inv = state.invoices.find(x => x.id === id);
       if (!inv) return;
       const s = state.settings;
+      const logoSrc = getActiveLogoSrc();
       const rows = (inv.items || []).map((it, idx) => `
         <tr class="border-b">
           <td class="p-2 text-center">${idx + 1}</td>
@@ -830,7 +890,7 @@
       document.getElementById('printArea').innerHTML = `
         <div class="flex justify-between border-b-2 border-slate-800 pb-4 mb-5">
           <div class="flex items-center gap-3">
-            ${s.logo ? `<img src="${s.logo}" alt="Logo" class="h-14 w-14 object-contain" />` : ''}
+            ${logoSrc ? `<img src="${logoSrc}" alt="Logo" referrerpolicy="no-referrer" class="h-14 w-14 object-contain" />` : ''}
             <div>
               <h1 class="text-xl font-bold uppercase">${s.company}</h1>
               <p class="text-xs">${s.address}</p>
@@ -990,13 +1050,17 @@
       if (!url) return alert('Isi URL Google Apps Script terlebih dahulu di tab Pengaturan.');
       try {
         document.getElementById('syncStatus').textContent = 'Menggabungkan & mengirim ke cloud...';
+        const safeSettings = { ...state.settings };
+        if (typeof safeSettings.logo === 'string' && safeSettings.logo.startsWith('data:')) {
+          safeSettings.logo = '';
+        }
         const res = await fetch(url, {
           method: 'POST',
           body: JSON.stringify({
             action: 'syncMerge',
             transactions: state.transactions,
             invoices: state.invoices,
-            settings: state.settings
+            settings: safeSettings
           })
         });
         const json = await res.json();
@@ -1004,13 +1068,17 @@
           state.transactions = mergeRecords(state.transactions, json.transactions || []);
           state.invoices = mergeRecords(state.invoices, json.invoices || []);
           if (json.settings && Object.keys(json.settings).length) {
-            state.settings = { ...state.settings, ...json.settings, gasUrl: url };
+            state.settings = {
+              ...state.settings,
+              ...Object.fromEntries(Object.entries(json.settings).filter(([, v]) => v !== '' && v !== null && v !== undefined)),
+              gasUrl: url
+            };
           }
           saveLocal();
           renderSettingsForm();
           renderAll();
           document.getElementById('syncStatus').textContent = 'Sinkron & Merge selesai (' + new Date().toLocaleTimeString('id-ID') + ')';
-          alert('Data berhasil digabung & disinkronkan ke Google Sheets!');
+          alert(json.message || 'Data berhasil digabung & disinkronkan ke Google Sheets!');
         } else {
           throw new Error(json.message || 'Gagal sinkronisasi');
         }
