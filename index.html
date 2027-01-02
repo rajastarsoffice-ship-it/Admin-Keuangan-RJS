@@ -955,6 +955,50 @@
     });
 
     // ===================================================================
+    // HELPER FETCH GOOGLE APPS SCRIPT (ANTI CORS / HTML ERROR)
+    // ===================================================================
+    async function callGasApi(gasUrl, payload = null) {
+      const cleanUrl = String(gasUrl || '').trim();
+      if (!cleanUrl || !/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec$/i.test(cleanUrl)) {
+        throw new Error('URL Web App GAS harus berakhiran /exec');
+      }
+
+      const options = payload
+        ? {
+            method: 'POST',
+            redirect: 'follow',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify(payload)
+          }
+        : {
+            method: 'GET',
+            redirect: 'follow'
+          };
+
+      const res = await fetch(cleanUrl + (payload ? '' : (cleanUrl.includes('?') ? '&' : '?') + 'action=getAll&_t=' + Date.now()), options);
+      const rawText = await res.text();
+
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} dari Google Apps Script`);
+      }
+
+      let json;
+      try {
+        json = JSON.parse(rawText);
+      } catch (e) {
+        if (rawText.includes('Accounts') || rawText.includes('ServiceLogin')) {
+          throw new Error('Akses GAS butuh login. Pastikan Deploy -> Who has access: Anyone.');
+        }
+        throw new Error('Respons GAS bukan JSON valid. Cek deployment Web App.');
+      }
+
+      if (json.status === 'error') {
+        throw new Error(json.message || 'Error dari Google Apps Script');
+      }
+      return json;
+    }
+
+    // ===================================================================
     // LOGO GOOGLE DRIVE + FALLBACK AMAN
     // ===================================================================
     function renderLogoIntoBox(boxId, imgClass, fallbackIcon) {
@@ -1011,13 +1055,19 @@
         const reader = new FileReader();
         reader.onload = ev => {
           if (file.type === 'image/svg+xml') {
-            resolve({ dataUrl: ev.target.result, mimeType: 'image/svg+xml', fallbackDataUrl: ev.target.result });
+    function compressImageToDataUrl(file, maxSize = 360) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = ev => {
+          if (file.type === 'image/svg+xml') {
+            const raw = String(ev.target.result || '');
+            resolve({ dataUrl: raw, mimeType: 'image/svg+xml', fallbackDataUrl: raw.length < 35000 ? raw : '' });
             return;
           }
           const img = new Image();
           img.onload = () => {
-            let w = img.width;
-            let h = img.height;
+            let w = img.width || maxSize;
+            let h = img.height || maxSize;
             if (w > maxSize || h > maxSize) {
               if (w > h) { h = Math.round((h * maxSize) / w); w = maxSize; }
               else { w = Math.round((w * maxSize) / h); h = maxSize; }
@@ -1033,8 +1083,8 @@
             }
             ctx.drawImage(img, 0, 0, w, h);
             const mime = isPng ? 'image/png' : 'image/jpeg';
-            const dataUrl = canvas.toDataURL(mime, 0.85);
-            resolve({ dataUrl, mimeType: mime, fallbackDataUrl: dataUrl });
+            const dataUrl = canvas.toDataURL(mime, 0.8);
+            resolve({ dataUrl, mimeType: mime, fallbackDataUrl: dataUrl.length < 35000 ? dataUrl : '' });
           };
           img.onerror = () => reject(new Error('File gambar tidak dapat dibaca.'));
           img.src = ev.target.result;
@@ -1053,7 +1103,7 @@
 
       try {
         showToast('Memproses logo...', 'info');
-        const processed = await compressImageToDataUrl(file, 420);
+        const processed = await compressImageToDataUrl(file, 360);
         const gasUrl = (appData.gasUrl || DEFAULT_GAS_URL || '').trim();
 
         // Simpan fallback lokal agar preview langsung muncul
@@ -1066,28 +1116,22 @@
           return;
         }
 
-        const res = await fetch(gasUrl, {
-          method: 'POST',
-          body: JSON.stringify({
-            action: 'uploadLogo',
-            dataUrl: processed.dataUrl,
-            fallbackDataUrl: processed.fallbackDataUrl.length < 40000 ? processed.fallbackDataUrl : '',
-            mimeType: processed.mimeType,
-            fileName: file.name.replace(/\.[^.]+$/, ''),
-            oldFileId: appData.company.logoFileId || ''
-          })
+        const json = await callGasApi(gasUrl, {
+          action: 'uploadLogo',
+          dataUrl: processed.dataUrl,
+          fallbackDataUrl: processed.fallbackDataUrl,
+          mimeType: processed.mimeType,
+          fileName: file.name.replace(/\.[^.]+$/, ''),
+          oldFileId: appData.company.logoFileId || ''
         });
-        const json = await res.json();
-        if (json.status === 'ok' && json.logoUrl) {
-          appData.company.logoUrl = json.logoUrl;
-          appData.company.logoFileId = json.logoFileId || '';
-          appData.company.logoViewUrl = json.logoViewUrl || '';
-          appData.company.updatedAt = new Date().toISOString();
-          saveData();
-          showToast('Logo berhasil diunggah ke Google Drive & disinkron!');
-        } else {
-          throw new Error(json.message || 'Upload logo gagal');
-        }
+
+        appData.company.logoUrl = json.logoUrl;
+        appData.company.logoFileId = json.logoFileId || '';
+        appData.company.logoViewUrl = json.logoViewUrl || '';
+        if (json.logoFallback) appData.company.logoFallback = json.logoFallback;
+        appData.company.updatedAt = new Date().toISOString();
+        saveData();
+        showToast('Logo berhasil diunggah ke Google Drive & disinkron!');
       } catch (err) {
         showToast('Gagal upload ke Drive: ' + err.message, 'error');
       } finally {
@@ -1769,7 +1813,11 @@
     });
 
     function saveGasUrl() {
-      appData.gasUrl = document.getElementById('set-gas-url').value.trim();
+      const raw = document.getElementById('set-gas-url').value.trim();
+      if (raw && !/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec$/i.test(raw)) {
+        return showToast('URL harus berformat https://script.google.com/macros/s/.../exec', 'error');
+      }
+      appData.gasUrl = raw;
       saveData();
       showToast('URL Google Apps Script disimpan.');
     }
@@ -1781,34 +1829,31 @@
         return;
       }
       try {
-        const res = await fetch(url + '?action=getAll');
-        const json = await res.json();
-        if (json.status === 'ok') {
-          appData.invoices = mergeList(appData.invoices, json.invoices || []);
-          appData.cashbook = mergeList(appData.cashbook, json.cashbook || []);
-          if (json.settings && Object.keys(json.settings).length) {
-            const s = json.settings;
-            appData.company = Object.assign({}, appData.company, {
-              name: s.name || appData.company.name,
-              phone: s.phone || appData.company.phone,
-              email: s.email || appData.company.email,
-              address: s.address || appData.company.address,
-              bank: s.bank || appData.company.bank,
-              account: s.account || appData.company.account,
-              holder: s.holder || appData.company.holder,
-              logoUrl: s.logoUrl || appData.company.logoUrl,
-              logoFileId: s.logoFileId || appData.company.logoFileId,
-              logoViewUrl: s.logoViewUrl || appData.company.logoViewUrl,
-              logoFallback: s.logoFallback || appData.company.logoFallback
-            });
-          }
-          saveData();
-          loadSettingsForm();
-          renderDashboard();
-          renderInvoices();
-          renderCashbook();
-          if (!silent) showToast('Data & logo tersinkron dari Cloud!');
+        const json = await callGasApi(url, null);
+        appData.invoices = mergeList(appData.invoices, json.invoices || []);
+        appData.cashbook = mergeList(appData.cashbook, json.cashbook || []);
+        if (json.settings && Object.keys(json.settings).length) {
+          const s = json.settings;
+          appData.company = Object.assign({}, appData.company, {
+            name: s.name || appData.company.name,
+            phone: s.phone || appData.company.phone,
+            email: s.email || appData.company.email,
+            address: s.address || appData.company.address,
+            bank: s.bank || appData.company.bank,
+            account: s.account || appData.company.account,
+            holder: s.holder || appData.company.holder,
+            logoUrl: s.logoUrl || appData.company.logoUrl,
+            logoFileId: s.logoFileId || appData.company.logoFileId,
+            logoViewUrl: s.logoViewUrl || appData.company.logoViewUrl,
+            logoFallback: s.logoFallback || appData.company.logoFallback
+          });
         }
+        saveData();
+        loadSettingsForm();
+        renderDashboard();
+        renderInvoices();
+        renderCashbook();
+        if (!silent) showToast('Data & logo tersinkron dari Cloud!');
       } catch (err) {
         if (!silent) showToast('Gagal tarik data: ' + err.message, 'error');
       }
@@ -1821,32 +1866,28 @@
         return;
       }
       try {
-        const res = await fetch(url, {
-          method: 'POST',
-          body: JSON.stringify({
-            action: 'syncMerge',
-            invoices: appData.invoices,
-            cashbook: appData.cashbook,
-            settings: appData.company
-          })
-        });
-        const json = await res.json();
-        if (json.status === 'ok') {
-          appData.invoices = mergeList(appData.invoices, json.invoices || []);
-          appData.cashbook = mergeList(appData.cashbook, json.cashbook || []);
-          if (json.settings && json.settings.logoUrl) {
-            appData.company.logoUrl = json.settings.logoUrl;
-            appData.company.logoFileId = json.settings.logoFileId || appData.company.logoFileId;
-          }
-          saveData();
-          loadSettingsForm();
-          renderDashboard();
-          renderInvoices();
-          renderCashbook();
-          if (!silent) showToast('Sinkronisasi & merge ke Cloud berhasil!');
-        } else {
-          throw new Error(json.message || 'Sync gagal');
+        const safeCompany = Object.assign({}, appData.company);
+        if (safeCompany.logoFallback && safeCompany.logoFallback.length > 35000) {
+          safeCompany.logoFallback = '';
         }
+        const json = await callGasApi(url, {
+          action: 'syncMerge',
+          invoices: appData.invoices,
+          cashbook: appData.cashbook,
+          settings: safeCompany
+        });
+        appData.invoices = mergeList(appData.invoices, json.invoices || []);
+        appData.cashbook = mergeList(appData.cashbook, json.cashbook || []);
+        if (json.settings && json.settings.logoUrl) {
+          appData.company.logoUrl = json.settings.logoUrl;
+          appData.company.logoFileId = json.settings.logoFileId || appData.company.logoFileId;
+        }
+        saveData();
+        loadSettingsForm();
+        renderDashboard();
+        renderInvoices();
+        renderCashbook();
+        if (!silent) showToast('Sinkronisasi & merge ke Cloud berhasil!');
       } catch (err) {
         if (!silent) showToast('Error sync: ' + err.message, 'error');
       }
